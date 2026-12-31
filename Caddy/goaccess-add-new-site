@@ -1,0 +1,26 @@
+log {
+    output file /var/log/caddy/blog.json {
+        roll_keep -1
+        roll_keep_for 876000h
+    }
+    format json
+}
+
+sudo nano /opt/goaccess/generate-reports.sh
+
+SITES=(
+add here 
+)
+
+sudo touch /opt/caddy/caddy-logs/blog.json
+
+
+cd /opt/caddy
+sudo docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+sudo docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+
+
+
+sudo bash /opt/goaccess/generate-reports.sh
+

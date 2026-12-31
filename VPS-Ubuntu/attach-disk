@@ -1,0 +1,50 @@
+# 1. List available disks
+lsblk
+
+# 2. Format the new 20 GB disk
+sudo mkfs.ext4 -m 0 /dev/sdb
+
+# 3. Create mount directory
+sudo mkdir -p /data
+
+# 4. Mount the disk
+sudo mount /dev/sdb /data
+
+# 5. Verify disk capacity
+df -h
+
+# 6. Get disk UUID
+sudo blkid /dev/sdb
+
+# 7. Open filesystem configuration
+sudo nano /etc/fstab
+
+# Add this line inside /etc/fstab:
+# UUID=3b681b9e-28a7-492e-a247-460c796fdf01 /data ext4 defaults,nofail 0 2
+
+# 8. Test automatic mount configuration
+sudo systemctl daemon-reload
+sudo mount -a
+
+# 9. Verify filesystem configuration
+sudo findmnt --verify
+
+# 10. Verify mounted disk
+df -hT /data
+lsblk
+df -h
+
+# 11. Check mount details
+findmnt /data
+
+
+sudo chown dev:dev /data
+sudo chmod 700 /data
+ls -ld /data
+
+
+sudo umount /data
+sudo systemctl daemon-reload
+df -h /data
+sudo mount -a
+findmnt /data

@@ -1,0 +1,126 @@
+1. Prepare a custom configset
+Start with Solr's default configset:
+
+
+bash
+/opt/solr/server/solr/configsets/_default
+Copy it into your own directory:
+
+
+bash
+cp -r /opt/solr/server/solr/configsets/_default \
+~/solr-configsets/ecom_products_conf
+Then customize:
+
+managed-schema.xml — define fields and field types.
+
+solrconfig.xml — configure request handlers and update processors.
+
+copyField — configure combined search fields.
+
+dynamicField — control flexible field naming.
+
+Disable automatic schema guessing if you want strict schema behavior.
+grep -n add-unknown-fields ~/solr-configsets/ecom_customers_conf/conf/solrconfig.xml
+
+
+You can name the configset whatever you like. It does not have to match the collection name.
+
+2. Upload configset to ZooKeeper
+Upload your local configuration:
+
+
+bash
+/opt/solr/bin/solr zk upconfig \
+-n ecom_products_conf \
+-d ~/solr-configsets/ecom_products_conf \
+-z vm-1:2181/solr
+ZooKeeper stores it under:
+
+
+text
+/configs/ecom_products_conf
+This makes the configuration available to SolrCloud.
+
+3. Create the collection
+Now create the collection and tell Solr which configset to use.
+
+
+bash
+curl -G "http://vm-1:8983/solr/admin/collections" \
+  --data-urlencode "action=CREATE" \
+  --data-urlencode "name=ecom_products" \
+  --data-urlencode "collection.configName=ecom_products_conf" \
+  --data-urlencode "numShards=1" \
+  --data-urlencode "nrtReplicas=1" \
+  --data-urlencode "wt=json"
+Solr creates the collection, its shard(s), and replicas using that configuration.
+
+Complete workflow
+Copy default configset
+
+Create your own local configuration directory.
+
+/opt/solr/server/solr/configsets/_default
+
+Customize configuration
+
+Edit schema, fields, field types and Solr settings.
+
+managed-schema.xml and solrconfig.xml
+
+Upload to ZooKeeper
+
+Make your configset available to SolrCloud.
+
+/configs/ecom_products_conf
+
+Create collection
+
+Choose configset, shard count and replica count.
+
+ecom_products
+
+Validate and index documents
+
+Check shard health, schema behavior and queries.
+
+ACTIVE / GREEN
+
+
+One important distinction
+Term
+
+Meaning
+
+Configset
+
+Defines how Solr handles and indexes data
+
+ZooKeeper
+
+Stores and distributes SolrCloud configuration
+
+Collection
+
+Your logical index/database
+
+Shard
+
+A partition of a collection
+
+Replica
+
+A copy of a shard
+
+Remember this: One configset can be reused by multiple collections. You don't need to create a completely new configset for every collection if they share the same schema and configuration.
+
+For example:
+
+ecom_products → ecom_products_conf
+
+ecom_categories → ecom_products_conf (if compatible)
+
+ecom_orders → ecom_orders_conf (if it needs a different schema)
+
+That's the basic SolrCloud configuration and collection lifecycle!

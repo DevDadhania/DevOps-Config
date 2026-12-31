@@ -1,0 +1,775 @@
+# Kubernetes MySQL Memory Investigation & Troubleshooting Runbook
+
+**Environment:** Kubernetes kubeadm cluster  
+**Namespace:** `studentapp-ns`  
+**MySQL Pod:** `studentapp-mysql-0`  
+**MySQL Operator:** Oracle MySQL Operator  
+**MySQL Version:** 8.4.0  
+**Node:** `k8s-worker-02` (`10.0.1.214`)
+
+---
+
+# 1. Problem Overview
+
+The Kubernetes worker node was experiencing high memory usage.
+
+Initial observations:
+- Worker memory usage reached approximately 96%.
+- MySQL was consuming approximately 2.1–2.2 GiB.
+- ClickHouse restarted during memory pressure.
+- MySQL memory appeared to increase over time, even without significant application traffic.
+
+**Objective:**
+1. Identify which component was consuming RAM.
+2. Inspect MySQL's internal memory allocations.
+3. Reduce unnecessary memory consumption.
+4. Investigate the MySQL Operator sidecar.
+5. Monitor memory to determine whether it continues growing.
+
+# 2. Check Kubernetes Node Memory
+
+First, check overall CPU and RAM usage across Kubernetes nodes.
+
+```bash
+kubectl top nodes
+```
+
+Example:
+
+```text
+NAME             CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+k8s-worker-02    313m         15%    4484Mi          76%
+```
+
+This tells us:
+- CPU usage: 15%
+- Memory consumption: 4484 MiB
+- Memory utilization: 76%
+
+To check the nodes continuously:
+
+```bash
+watch -n 5 kubectl top nodes
+```
+
+# 3. Check Memory Usage of All Pods
+
+Check resource consumption across the namespace:
+
+```bash
+kubectl top pods -n studentapp-ns
+```
+
+To sort pods by memory:
+
+```bash
+kubectl top pods -n studentapp-ns --sort-by=memory
+```
+
+To check MySQL specifically:
+
+```bash
+kubectl top pod studentapp-mysql-0 -n studentapp-ns
+```
+
+# 4. Check Memory Usage of Individual Containers
+
+A Kubernetes Pod can contain multiple containers.
+
+Our MySQL Pod contains:
+- `mysql`: Main MySQL database container.
+- `sidecar`: MySQL Shell process managed by the MySQL Operator.
+
+To check their memory separately:
+
+```bash
+kubectl top pod studentapp-mysql-0 -n studentapp-ns --containers
+```
+
+Our observed output:
+
+```text
+POD                  NAME       CPU     MEMORY
+studentapp-mysql-0   mysql      17m     724Mi
+studentapp-mysql-0   sidecar    0m      130Mi
+```
+
+This is important because checking only the Pod hides the individual container breakdown.
+
+# 5. Inspect MySQL Process Memory
+
+We can inspect the actual Linux process memory from inside the MySQL container.
+
+```bash
+kubectl exec -n studentapp-ns studentapp-mysql-0 -c mysql -- \
+sh -c "grep -E 'VmRSS|RssAnon|RssFile|VmSize|VmSwap' /proc/1/status"
+```
+
+Important fields:
+
+| Field | Meaning |
+|---|---|
+| VmRSS | Physical RAM currently resident |
+| RssAnon | Anonymous memory |
+| RssFile | File-backed memory |
+| VmSize | Virtual memory size |
+| VmSwap | Swap memory |
+
+Our observed output:
+
+```text
+VmRSS:     766980 kB
+RssAnon:   726020 kB
+RssFile:    40960 kB
+```
+
+This indicates that the MySQL process was using approximately 749 MiB of resident memory.
+
+Note: RSS and `kubectl top` are different measurements and can vary slightly because of sampling time and accounting methods.
+
+# 6. Inspect MySQL Internal Memory
+
+Connect to MySQL:
+
+```bash
+kubectl exec -it studentapp-mysql-0 -n studentapp-ns -c mysql -- mysql -uroot -p
+```
+
+Use the appropriate root password from the configured Kubernetes Secret.
+
+Alternatively, connect using your existing application credentials.
+
+## 6.1 Check InnoDB Buffer Pool
+
+```sql
+SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
+```
+
+Our result:
+
+```text
+134217728
+```
+
+This is 128 MiB.
+
+Check buffer pool usage:
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_pages%';
+```
+
+Calculate:
+
+```text
+Page size = 16 KiB
+Total pages = 8192
+Total buffer pool = 128 MiB
+```
+
+## 6.2 Check Group Replication Message Cache
+
+```sql
+SHOW VARIABLES LIKE 'group_replication_message_cache_size';
+```
+
+Initially:
+
+```text
+1073741824
+```
+
+This is 1 GiB.
+
+This setting limits the Group Replication message cache.
+
+We investigated its memory allocation using Performance Schema.
+
+## 6.3 Check TempTable Memory
+
+```sql
+SHOW VARIABLES LIKE 'temptable_max_ram';
+SHOW VARIABLES LIKE 'temptable_max_mmap';
+SHOW VARIABLES LIKE 'temptable_use_mmap';
+```
+
+Initially, `temptable_max_ram` was 1 GiB.
+
+This setting controls the RAM limit for MySQL's internal TempTable storage engine.
+
+## 6.4 Check InnoDB Log Buffer
+
+```sql
+SHOW VARIABLES LIKE 'innodb_log_buffer_size';
+```
+
+Our value:
+
+```text
+67108864
+```
+
+This is 64 MiB.
+
+Do not change it without checking the application's transaction workload.
+
+# 7. Performance Schema Memory Investigation
+
+Performance Schema helps identify memory allocated by different MySQL components.
+
+First, check whether it is enabled:
+
+```sql
+SHOW VARIABLES LIKE 'performance_schema';
+```
+
+Expected:
+
+```text
+ON
+```
+
+## 7.1 Get Total Tracked Memory
+
+```sql
+SELECT
+    ROUND(
+        SUM(CURRENT_NUMBER_OF_BYTES_USED) / 1024 / 1024,
+        2
+    ) AS tracked_memory_mb
+FROM performance_schema.memory_summary_global_by_event_name;
+```
+
+Our observed result:
+
+```text
+540.79 MiB
+```
+
+This represents memory tracked by Performance Schema, not the complete MySQL process RSS.
+
+## 7.2 Find the Largest Memory Allocations
+
+This is one of the most useful diagnostic queries.
+
+```sql
+SELECT
+    EVENT_NAME,
+    ROUND(
+        CURRENT_NUMBER_OF_BYTES_USED / 1024 / 1024,
+        2
+    ) AS used_mb
+FROM performance_schema.memory_summary_global_by_event_name
+ORDER BY CURRENT_NUMBER_OF_BYTES_USED DESC
+LIMIT 20;
+```
+
+Our observed major allocations:
+
+| Component | Memory |
+|---|---:|
+| InnoDB buffer pool | 130.88 MiB |
+| InnoDB log buffer | 64 MiB |
+| Statement digest statistics | 40.28 MiB |
+| InnoDB ut0link_buf | 24 MiB |
+| InnoDB lock system | 22.22 MiB |
+| Statement history | 14.42 MiB |
+| Error summaries | 13.86 MiB |
+
+This helped identify which MySQL components were consuming the most tracked memory.
+
+## 7.3 Inspect XCom Cache Specifically
+
+```sql
+SELECT
+    EVENT_NAME,
+    ROUND(
+        CURRENT_NUMBER_OF_BYTES_USED / 1024 / 1024,
+        2
+    ) AS used_mb
+FROM performance_schema.memory_summary_global_by_event_name
+WHERE EVENT_NAME LIKE '%xcom_cache%';
+```
+
+Before tuning, we observed approximately 765 MiB.
+
+After reducing the cache limit, the result became:
+
+```text
+memory/group_rpl/GCS_XCom::xcom_cache | 0.1765 MiB
+```
+
+This confirmed that the XCom cache allocation had become very small.
+
+## 7.4 Understand Tracked vs Untracked Memory
+
+Compare:
+
+```sql
+SELECT
+    ROUND(
+        SUM(CURRENT_NUMBER_OF_BYTES_USED) / 1024 / 1024,
+        2
+    ) AS tracked_memory_mb
+FROM performance_schema.memory_summary_global_by_event_name;
+```
+
+With:
+
+```bash
+kubectl exec -n studentapp-ns studentapp-mysql-0 -c mysql -- \
+sh -c "grep -E 'VmRSS|RssAnon|RssFile' /proc/1/status"
+```
+
+The difference is memory not represented in the Performance Schema total.
+
+It can include allocations that are not instrumented, allocator overhead and other process memory.
+
+A difference does not automatically mean a memory leak.
+
+# 8. Memory Configuration Changes
+
+We tested reducing two MySQL memory limits.
+
+## 8.1 Reduce Group Replication Message Cache
+
+The original value was 1 GiB.
+
+We changed it at runtime:
+
+```sql
+SET GLOBAL group_replication_message_cache_size = 134217728;
+```
+
+Verify:
+
+```sql
+SHOW GLOBAL VARIABLES LIKE 'group_replication_message_cache_size';
+```
+
+Expected:
+
+```text
+134217728
+```
+
+This is 128 MiB.
+
+**Important:** Do not put this setting into the operator's MySQL option file based on our experience. MySQL startup failed with:
+
+```text
+unknown variable 'group_replication_message_cache_size=134217728'
+```
+
+We removed it from the startup configuration.
+
+We subsequently discussed `SET PERSIST` as a way to retain the setting, but its persistence must be verified in the running MySQL instance before relying on it.
+
+Check the persisted value:
+
+```sql
+SELECT *
+FROM performance_schema.persisted_variables
+WHERE VARIABLE_NAME = 'group_replication_message_cache_size';
+```
+
+If no row is returned, do not assume the setting will survive a restart.
+
+## 8.2 Reduce TempTable RAM
+
+Original value:
+
+```text
+1073741824 = 1 GiB
+```
+
+We changed it at runtime:
+
+```sql
+SET GLOBAL temptable_max_ram = 134217728;
+```
+
+Verify:
+
+```sql
+SHOW GLOBAL VARIABLES LIKE 'temptable_max_ram';
+```
+
+Expected:
+
+```text
+134217728 = 128 MiB
+```
+
+This reduces the RAM limit available to the internal TempTable engine.
+
+## 8.3 Important Difference Between Runtime and Startup Configuration
+
+- `SET GLOBAL`: Changes a variable at runtime.
+- `SET PERSIST`: Changes a variable at runtime and stores it for future restarts, if supported.
+- MySQL option files: Apply configuration during startup.
+- Operator `spec.mycnf`: Allows custom MySQL configuration through the InnoDBCluster resource.
+
+Do not assume that every runtime variable is valid in a startup option file.
+
+# 9. MySQL Operator Configuration and Startup Failure Recovery
+
+We initially tried to put the Group Replication cache setting into the MySQL option file.
+
+This caused the MySQL container startup to fail.
+
+The error was:
+
+```text
+[ERROR] [MY-000067] [Server] unknown variable
+'group_replication_message_cache_size=134217728'.
+
+[ERROR] [MY-010119] [Server] Aborting
+```
+
+## 9.1 Correct the InnoDBCluster Configuration
+
+Our cluster resource:
+
+```text
+studentapp-mysql
+```
+
+Namespace:
+
+```text
+studentapp-ns
+```
+
+We removed the unsupported setting from `spec.mycnf`.
+
+The configuration used for recovery was:
+
+```ini
+[mysqld]
+temptable_max_ram=134217728
+```
+
+Apply:
+
+```bash
+kubectl patch innodbcluster studentapp-mysql \
+-n studentapp-ns \
+--type=merge \
+-p '{"spec":{"mycnf":"[mysqld]\ntemptable_max_ram=134217728\n"}}'
+```
+
+## 9.2 Correct the ConfigMap
+
+The operator-generated configuration ConfigMap was:
+
+```text
+studentapp-mysql-initconf
+```
+
+Its extra configuration file was:
+
+```text
+99-extra.cnf
+```
+
+We corrected it to:
+
+```ini
+[mysqld]
+temptable_max_ram=134217728
+```
+
+Command used:
+
+```bash
+kubectl patch configmap studentapp-mysql-initconf \
+-n studentapp-ns \
+--type=merge \
+-p '{"data":{"99-extra.cnf":"[mysqld]\ntemptable_max_ram=134217728\n"}}'
+```
+
+Note: The operator manages this ConfigMap. Prefer configuring through the InnoDBCluster resource and verify that the generated ConfigMap matches. A direct ConfigMap change can be overwritten by reconciliation.
+
+## 9.3 Verify Configuration
+
+```bash
+kubectl get innodbcluster studentapp-mysql \
+-n studentapp-ns -o yaml
+```
+
+Check the ConfigMap:
+
+```bash
+kubectl get configmap studentapp-mysql-initconf \
+-n studentapp-ns -o yaml
+```
+
+## 9.4 Restart the MySQL Pod After Correcting Configuration
+
+```bash
+kubectl delete pod studentapp-mysql-0 -n studentapp-ns
+```
+
+The StatefulSet/operator recreates the Pod.
+
+Monitor:
+
+```bash
+kubectl get pods -n studentapp-ns -w
+```
+
+Check MySQL logs if startup fails:
+
+```bash
+kubectl logs studentapp-mysql-0 \
+-n studentapp-ns -c mysql --previous
+```
+
+Check init container logs if the initialization container fails:
+
+```bash
+kubectl logs studentapp-mysql-0 \
+-n studentapp-ns -c initmysql --previous
+```
+
+Do not delete the PVC or StatefulSet when troubleshooting this configuration error.
+
+# 10. Investigate the MySQL Operator Sidecar
+
+The MySQL Pod has two containers:
+
+```text
+mysql
+sidecar
+```
+
+We checked their memory separately:
+
+```bash
+kubectl top pod studentapp-mysql-0 \
+-n studentapp-ns --containers
+```
+
+The sidecar was using approximately 130 MiB.
+
+We inspected its process:
+
+```bash
+kubectl exec -n studentapp-ns studentapp-mysql-0 \
+-c sidecar -- sh -c \
+'cat /proc/1/status | grep -E "Name|VmRSS|RssAnon|RssFile"'
+```
+
+Observed:
+
+```text
+Name:     mysqlsh
+VmRSS:    171768 kB
+RssAnon:  126968 kB
+RssFile:   44800 kB
+```
+
+We also checked its command:
+
+```bash
+kubectl get pod studentapp-mysql-0 \
+-n studentapp-ns \
+-o jsonpath='{.spec.containers[?(@.name=="sidecar")].command}{"\n"}{.spec.containers[?(@.name=="sidecar")].args}{"\n"}'
+```
+
+Command:
+
+```text
+mysqlsh --pym mysqloperator sidecar
+```
+
+This confirmed that the sidecar is MySQL Shell running the MySQL Operator's management process.
+
+**Do not remove or kill this sidecar just to save RAM.** It supports operator management of the database.
+
+# 11. Monitor MySQL Memory Over Time
+
+A single memory reading cannot establish a memory leak.
+
+We monitored MySQL twice, 30 minutes apart.
+
+First reading:
+
+```text
+mysql     724Mi
+sidecar   130Mi
+```
+
+After 30 minutes:
+
+```text
+mysql     725Mi
+sidecar   130Mi
+```
+
+The change was only 1 MiB for MySQL.
+
+This indicated stable memory usage during that observation period.
+
+## Continuous Monitoring
+
+```bash
+watch -n 60 'kubectl top pod studentapp-mysql-0 -n studentapp-ns --containers'
+```
+
+To monitor node memory:
+
+```bash
+watch -n 60 kubectl top nodes
+```
+
+To monitor all namespace pods:
+
+```bash
+watch -n 60 'kubectl top pods -n studentapp-ns --sort-by=memory'
+```
+
+For a longer observation, record readings every 30 minutes for at least 24 hours.
+
+# 12. Complete Diagnostic Command Reference
+
+## Kubernetes
+
+Check nodes:
+
+```bash
+kubectl top nodes
+```
+
+Check all namespace pods:
+
+```bash
+kubectl top pods -n studentapp-ns
+```
+
+Check individual MySQL containers:
+
+```bash
+kubectl top pod studentapp-mysql-0 -n studentapp-ns --containers
+```
+
+Check pod placement:
+
+```bash
+kubectl get pods -n studentapp-ns -o wide
+```
+
+Check Pod details and events:
+
+```bash
+kubectl describe pod studentapp-mysql-0 -n studentapp-ns
+```
+
+Check MySQL logs:
+
+```bash
+kubectl logs studentapp-mysql-0 -n studentapp-ns -c mysql
+```
+
+Check previous container logs:
+
+```bash
+kubectl logs studentapp-mysql-0 -n studentapp-ns -c mysql --previous
+```
+
+## Linux process memory
+
+MySQL:
+
+```bash
+kubectl exec -n studentapp-ns studentapp-mysql-0 -c mysql -- \
+sh -c "grep -E 'VmRSS|RssAnon|RssFile|VmSize|VmSwap' /proc/1/status"
+```
+
+Sidecar:
+
+```bash
+kubectl exec -n studentapp-ns studentapp-mysql-0 -c sidecar -- \
+sh -c "grep -E 'VmRSS|RssAnon|RssFile|VmSize|VmSwap' /proc/1/status"
+```
+
+## MySQL
+
+Check memory settings:
+
+```sql
+SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
+SHOW VARIABLES LIKE 'innodb_log_buffer_size';
+SHOW VARIABLES LIKE 'group_replication_message_cache_size';
+SHOW VARIABLES LIKE 'temptable_max_ram';
+```
+
+Check current memory allocations:
+
+```sql
+SELECT
+    EVENT_NAME,
+    ROUND(CURRENT_NUMBER_OF_BYTES_USED / 1024 / 1024, 2) AS used_mb
+FROM performance_schema.memory_summary_global_by_event_name
+ORDER BY CURRENT_NUMBER_OF_BYTES_USED DESC
+LIMIT 20;
+```
+
+Check total tracked memory:
+
+```sql
+SELECT
+    ROUND(SUM(CURRENT_NUMBER_OF_BYTES_USED) / 1024 / 1024, 2)
+    AS tracked_memory_mb
+FROM performance_schema.memory_summary_global_by_event_name;
+```
+
+Check XCom cache:
+
+```sql
+SELECT
+    EVENT_NAME,
+    ROUND(CURRENT_NUMBER_OF_BYTES_USED / 1024 / 1024, 2) AS used_mb
+FROM performance_schema.memory_summary_global_by_event_name
+WHERE EVENT_NAME LIKE '%xcom_cache%';
+```
+
+# 13. Current Results and Conclusion
+
+Our latest observed memory usage:
+
+| Component | Memory |
+|---|---:|
+| MySQL container | 725 MiB |
+| MySQL Operator sidecar | 130 MiB |
+| Total Pod memory | Approximately 855 MiB |
+
+XCom cache:
+
+```text
+Approximately 0.18 MiB
+```
+
+MySQL memory was stable over the 30-minute observation period:
+
+```text
+724 MiB → 725 MiB
+```
+
+The original memory consumption was approximately 2.1–2.2 GiB for MySQL.
+
+After the investigation and configuration changes, MySQL consumption reduced substantially.
+
+**Final conclusion:**
+
+- We identified a large Group Replication XCom cache allocation.
+- We reduced its runtime limit.
+- We reduced the TempTable RAM limit.
+- We recovered MySQL after correcting an invalid startup configuration.
+- We separately measured the MySQL Shell sidecar.
+- We confirmed that memory remained stable during a 30-minute observation.
+
+A 30-minute stable reading does not prove that long-term memory growth is resolved. Continue monitoring for at least 24–48 hours.
+
+**Most important rule:** Always identify the component consuming memory before changing MySQL settings. Avoid changing InnoDB, Performance Schema, or operator configurations blindly.

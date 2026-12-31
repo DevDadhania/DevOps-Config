@@ -1,0 +1,380 @@
+SolrCloud Shard Migration – Identification, Comparison, Validation & Cleanup
+
+
+1. Objective
+
+Initially, the SolrCloud collection demo was using a single shared shard.
+
+Later, the collection was partitioned into three new shards.
+
+The objective was to:
+
+Identify the old shard.
+Identify the newly created partitions.
+Verify the SolrCloud collection structure.
+Check shard states and replica health.
+Compare document counts between old and new shards.
+Validate that the new partitions contain the expected documents.
+Identify whether the old shard was still registered or loaded.
+Check whether old shard files were consuming disk space.
+Confirm that the old shard could be safely removed without affecting the new partitions.
+
+
+2. Initial Solr Configuration
+
+SolrCloud collection:
+
+Collection name: demo
+
+Initially, the collection used a single shared shard.
+
+During partitioning, three new partitions were created.
+
+The Solr UI displayed the following entries:
+
+demo_s1r1_(inactive): 8.7 KB
+demo_s11_r4: 8.6 KB
+demo_s10_r3: 4.4 KB
+demo_s12_r5: 118 bytes
+
+The old entry was suspected to be leftover data from the original shared-shard configuration.
+
+
+3. Solr SSH Port Forwarding
+
+Local access to Solr was configured using SSH port forwarding.
+
+Command:
+
+ssh -N
+-L 127.0.0.1:8983:10.240.0.15:8983
+-L 127.0.0.1:8081:127.0.0.1:8080
+-L 127.0.0.1:8100:127.0.0.1:8100
+dev@<vm-1-host>
+
+Reason for explicitly specifying 127.0.0.1:
+
+The initial SSH command produced:
+
+bind [::1]:8983: Cannot assign requested address bind [::1]:8081: Cannot assign requested address bind [::1]:8100: Cannot assign requested address
+
+The issue was caused by SSH attempting to bind to IPv6 localhost.
+
+Explicitly binding the local ports to IPv4 resolved the binding issue.
+
+
+4. Identify Solr Collections
+
+Command:
+
+curl "http://localhost:8983/solr/admin/collections?action=LIST&wt=json&indent=true"
+
+Result:
+
+{ "collections": [ "demo" ] }
+
+Conclusion:
+
+Only one SolrCloud collection exists:
+
+demo
+
+The three partitions are not three separate collections. They belong to the same collection.
+
+
+5. Identify All Shards
+
+Command:
+
+curl -s "http://localhost:8983/solr/admin/collections?action=CLUSTERSTATUS&collection=demo&wt=json&indent=true"
+
+Extract shard names:
+
+curl -s "http://localhost:8983/solr/admin/collections?action=CLUSTERSTATUS&collection=demo&wt=json"
+| jq -r '.cluster.collections.demo.shards | keys[]'
+
+Initial result:
+
+shard1 shard1_0 shard1_1 shard1_2
+
+Interpretation:
+
+shard1: Original shard.
+shard1_0: New partition 1.
+shard1_1: New partition 2.
+shard1_2: New partition 3.
+6. Verify Shard States
+
+Command:
+
+curl -s "http://localhost:8983/solr/admin/collections?action=CLUSTERSTATUS&collection=demo&wt=json"
+| jq -r '.cluster.collections.demo.shards | to_entries[] | "(.key) | state=(.value.state) | health=(.value.health)"'
+
+Observed result:
+
+shard1 | state=inactive | health=GREEN shard1_0 | state=active | health=GREEN shard1_1 | state=active | health=GREEN shard1_2 | state=active | health=GREEN
+
+Interpretation:
+
+Original shard1 was marked inactive.
+All three newly created shards were active.
+All three new shards had GREEN health.
+7. Verify Replica Details
+
+Command:
+
+curl -s "http://localhost:8983/solr/admin/collections?action=CLUSTERSTATUS&collection=demo&wt=json"
+| jq -r '.cluster.collections.demo.shards | to_entries[] | .key as s | .value.replicas | to_entries[] | "\(s) | (.value.core) | (.value.state)"'
+
+New partition replicas:
+
+shard1_0: demo_shard1_0_replica_n3
+
+shard1_1: demo_shard1_1_replica_n4
+
+shard1_2: demo_shard1_2_replica_n5
+
+Replica configuration:
+
+Replica type: NRT
+Number of replicas per shard: 1
+All new replicas: ACTIVE
+Each new replica: Leader
+All new replicas: GREEN
+8. Verify Document Counts
+
+Collection-level query:
+
+curl -s "http://localhost:8983/solr/demo/select?q=*:*&rows=0&wt=json"
+
+Observed response:
+
+{ "response": { "numFound": 3, "start": 0, "numFoundExact": true, "docs": [] } }
+
+Total documents returned by the collection:
+
+3
+
+Per-shard count checks were performed using:
+
+for shard in shard1 shard1_0 shard1_1 shard1_2; do echo "===== $shard =====" curl -s "http://localhost:8983/solr/demo/select?q=*:*&shards=$shard&rows=0&wt=json"
+| jq '.response.numFound' done
+
+Observed results:
+
+shard1: 3 shard1_0: 1 shard1_1: 2 shard1_2: 0
+
+Important:
+
+These counts establish that the new partitions collectively contain three documents. Equal document counts alone do not prove that the old and new shards contain identical documents.
+
+9. Compare Document IDs
+
+New partition document IDs were checked.
+
+Observed results:
+
+shard1_0: 1
+
+shard1_1: 2 3
+
+shard1_2: No documents
+
+The initial old-shard document ID query did not return valid JSON.
+
+The following endpoint was attempted:
+
+http://localhost:8983/solr/demo_shard1_replica_n1/select
+
+It returned:
+
+HTTP 404
+
+Error:
+
+no handler, collection, or core for /demo_shard1_replica_n1/select
+
+This indicated that the old core was not available through that endpoint.
+
+10. Verify Old Core Registration
+
+Command:
+
+curl -s "http://localhost:8983/solr/admin/cores?action=STATUS&core=demo_shard1_replica_n1&wt=json"
+
+Observed response:
+
+{ "responseHeader": { "status": 0, "QTime": 0 }, "initFailures": {}, "status": { "demo_shard1_replica_n1": {} } }
+
+Interpretation:
+
+The old core was not loaded with a normal core status entry.
+
+The empty status object does not establish that the old core's files have been deleted.
+
+11. Verify Old Shard Metadata
+
+Command:
+
+curl -s "http://localhost:8983/solr/admin/collections?action=CLUSTERSTATUS&collection=demo&wt=json"
+| jq '.cluster.collections.demo.shards.shard1'
+
+Observed result:
+
+null
+
+Interpretation:
+
+The old shard shard1 was no longer present in the current collection's shard metadata at the time of this check.
+
+This means the old shard was not available for deletion through the collection's normal DELETESHARD operation.
+
+The current shard list was:
+
+shard1_0 shard1_1 shard1_2
+
+12. Check Solr Data Directory
+
+The Solr data directory was identified as:
+
+/data/solr/data
+
+Command:
+
+sudo find /data/solr/data -maxdepth 2 -type d -name 'shard1'
+
+Observed output:
+
+/data/solr/data/demo_shard1_2_replica_n5 /data/solr/data/demo_shard1_0_replica_n3 /data/solr/data/demo_shard1_1_replica_n4
+
+Interpretation:
+
+The three new partition directories exist.
+
+The following old directory was not found:
+
+demo_shard1_replica_n1
+
+This indicates that the original shard directory is not present under the inspected data directory.
+
+No manual directory deletion was required.
+
+13. Final SolrCloud Structure
+
+Collection:
+
+demo
+
+Current partitions:
+
+shard1_0 Core: demo_shard1_0_replica_n3 State: ACTIVE Health: GREEN Documents: 1
+shard1_1 Core: demo_shard1_1_replica_n4 State: ACTIVE Health: GREEN Documents: 2
+shard1_2 Core: demo_shard1_2_replica_n5 State: ACTIVE Health: GREEN Documents: 0
+
+Original shard:
+
+shard1 State: No longer present in current collection metadata. Old core: Not loaded. Old directory: Not found in /data/solr/data.
+
+14. Final Validation Summary
+
+Collection validation:
+
+Collection demo exists.
+Only one collection is configured.
+Three new partitions exist.
+All three new partitions are ACTIVE.
+All three new partitions have GREEN health.
+All three replicas are NRT.
+Each new shard has one active replica.
+Total collection document count: 3.
+New partition document counts: 1 + 2 + 0 = 3.
+New partition document IDs observed: 1, 2, 3.
+Old shard is absent from current collection metadata.
+Old core is not loaded.
+Old core directory was not found in the inspected Solr data directory.
+15. Cleanup Decision
+
+The old shard should not be deleted again through the Solr Collections API because it is already absent from the current collection metadata.
+
+No DELETESHARD command is necessary.
+
+No DELETEREPLICA command is necessary.
+
+No manual filesystem deletion is necessary because the old core directory was not found in the inspected data directory.
+
+The three new partitions should remain untouched.
+
+16. Useful Commands for Future Solr Migrations
+
+List collections:
+
+curl "http://localhost:8983/solr/admin/collections?action=LIST&wt=json"
+
+Check cluster status:
+
+curl "http://localhost:8983/solr/admin/collections?action=CLUSTERSTATUS&collection=demo&wt=json&indent=true"
+
+List shards:
+
+curl -s "http://localhost:8983/solr/admin/collections?action=CLUSTERSTATUS&collection=demo&wt=json"
+| jq -r '.cluster.collections.demo.shards | keys[]'
+
+Check shard states:
+
+curl -s "http://localhost:8983/solr/admin/collections?action=CLUSTERSTATUS&collection=demo&wt=json"
+| jq -r '.cluster.collections.demo.shards | to_entries[] | "(.key) | (.value.state) | (.value.health)"'
+
+Check total document count:
+
+curl -s "http://localhost:8983/solr/demo/select?q=*:*&rows=0&wt=json"
+| jq '.response.numFound'
+
+Check loaded cores:
+
+curl -s "http://localhost:8983/solr/admin/cores?action=STATUS&wt=json"
+| jq '.status | keys'
+
+Check Solr disk directories:
+
+sudo find /data/solr/data -maxdepth 2 -type d
+
+Check directory sizes:
+
+sudo du -sh /data/solr/data/*
+
+Check memory:
+
+free -h
+
+17. Important Lessons for Future Migrations
+Always take a backup before changing SolrCloud shard configurations.
+Identify collections and shards separately.
+Do not confuse a shard with a replica or core.
+Verify shard state and replica state independently.
+Compare actual document IDs, not only document counts.
+Verify collection-level document counts after migration.
+Check ZooKeeper/cluster metadata before deleting anything.
+Check whether the old core is still loaded.
+Inspect the actual Solr data directory before assuming old index files exist.
+Never manually remove active Solr core directories.
+Do not run DELETESHARD against a shard that is already absent from collection metadata.
+Validate application reads and writes after migration.
+Final Conclusion
+
+The original shared-shard configuration was replaced with three active partitions inside the same SolrCloud collection demo.
+
+The new partitions are:
+
+shard1_0
+shard1_1
+shard1_2
+
+All three partitions are ACTIVE and GREEN.
+
+The collection reports three documents, distributed across the new partitions as 1, 2, and 0.
+
+The old shard shard1 is absent from the current collection metadata, its old core is not loaded, and its directory was not found under /data/solr/data.
+
+Therefore, no additional shard deletion or filesystem cleanup is required based on the checks performed.
+
+The new three-partition configuration is the current configuration to retain.

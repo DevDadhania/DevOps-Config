@@ -1,0 +1,22 @@
+<solr>
+
+  <int name="maxBooleanClauses">${solr.max.booleanClauses:1024}</int>
+  <str name="sharedLib">${solr.sharedLib:}</str>
+  <str name="modules">${solr.modules:}</str>
+  <str name="allowPaths">${solr.allowPaths:}</str>
+  <str name="allowUrls">${solr.allowUrls:}</str>
+  <str name="hideStackTrace">${solr.hideStackTrace:false}</str>
+
+#Need td add this backup parameters
+  <backup>
+    <repository name="gcs-backups-1" class="org.apache.solr.gcs.GCSBackupRepository">
+      <str name="gcsBucket">experro-eu-prod-solr-backup</str>
+      <str name="gcsCredentialPath">/var/solr/gcs-credentials/service-account-key.json</str>
+    </repository>
+  </backup>
+
+##
+  <solrcloud>
+
+    <str name="host">${host:}</str>
+    <int name="hostPort">${solr.port.advertise:0}</int>
